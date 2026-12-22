@@ -1,0 +1,33 @@
+name: build-hok-probe
+
+on: [push, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build arm64 iOS dylib
+        run: |
+          SDK=$(xcrun --sdk iphoneos --show-sdk-path)
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64 \
+            -miphoneos-version-min=15.0 \
+            -isysroot "$SDK" \
+            -std=c++17 -fobjc-arc -dynamiclib -O2 -fvisibility=hidden \
+            -framework Foundation -Wl,-undefined,dynamic_lookup \
+            -o libCompat.dylib runtime_probe.mm
+          file libCompat.dylib
+          otool -hv libCompat.dylib
+          codesign --force --sign - libCompat.dylib
+          shasum -a 256 libCompat.dylib
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: libCompat-ios-arm64
+          path: libCompat.dylib
+          if-no-files-found: error
