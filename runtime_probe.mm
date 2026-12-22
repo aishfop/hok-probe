@@ -145,7 +145,9 @@ struct ProbeContext {
 
 static void LogActor(ProbeContext &c, void *actor, int idx) {
     if (!actor) return;
-    void *meta = ReadObjectField(actor, c.fTheMeta);
+    // ActorMeta is a C# value type (struct). `theMeta` is embedded inline in
+    // ActorLinker at offset 0x548, NOT a pointer field.
+    void *meta = c.fTheMeta ? reinterpret_cast<char *>(actor) + p_field_get_offset(c.fTheMeta) : nullptr;
     float x = 0, y = 0, z = 0;
     if (c.fPosition) {
         auto *p = reinterpret_cast<float *>(reinterpret_cast<char *>(actor) + p_field_get_offset(c.fPosition));
@@ -169,6 +171,62 @@ static void LogActor(ProbeContext &c, void *actor, int idx) {
     if (c.fInCamera) inCamera = *reinterpret_cast<bool *>(reinterpret_cast<char *>(actor) + p_field_get_offset(c.fInCamera));
     LOGF(@"[A%02d] ptr=%p objID=%u meta=%p camp=%d cfg=%d actorType=%d subType=%d playerId=%u rawPlayerId=%u pos=(%.2f,%.2f,%.2f) logicVis=%d meshVis=%d inCam=%d",
          idx, actor, objId, meta, camp, configId, actorType, subType, playerId, rawPlayerId, x, y, z, logicVisible, meshVisible, inCamera);
+}
+
+static ProbeContext gCtx;
+static void *gActorMgr;
+static void *gGetHeroCount;
+static void *gGetHeroByIndex;
+static void *gGetTotalCount;
+static void *gGetHostRawId;
+static int gTick = 0;
+
+static bool InvokeInt(void *method, void *instance, void **params, int32_t *out, void **excOut) {
+    void *exc = nullptr;
+    void *ret = p_runtime_invoke(method, instance, params, &exc);
+    if (excOut) *excOut = exc;
+    if (!ret || exc) return false;
+    void *raw = p_object_unbox(ret);
+    if (!raw) return false;
+    *out = *reinterpret_cast<int32_t *>(raw);
+    return true;
+}
+
+static void ProbeTick() {
+    @try {
+        int tick = gTick++;
+        void *exc = nullptr;
+        int32_t heroCount = -1;
+        bool ok = InvokeInt(gGetHeroCount, gActorMgr, nullptr, &heroCount, &exc);
+        LOGF(@"[tick %d] GetHeroActorCount ok=%d count=%d exc=%p", tick, ok, heroCount, exc);
+        if (gGetTotalCount) {
+            int32_t total = -1; void *exc2 = nullptr;
+            bool ok2 = InvokeInt(gGetTotalCount, gActorMgr, nullptr, &total, &exc2);
+            LOGF(@"[tick %d] GetActorTotalCount ok=%d count=%d exc=%p", tick, ok2, total, exc2);
+        }
+        if (gGetHostRawId) {
+            int32_t hostId = -1; void *exc3 = nullptr;
+            bool ok3 = InvokeInt(gGetHostRawId, gActorMgr, nullptr, &hostId, &exc3);
+            LOGF(@"[tick %d] GetRawHostPlayerActorId ok=%d id=%d exc=%p", tick, ok3, hostId, exc3);
+        }
+        if (ok && heroCount > 0) {
+            for (int i = 0; i < heroCount && i < 64; i++) {
+                int32_t index = i;
+                void *params[1] = { &index };
+                void *e = nullptr;
+                void *actor = p_runtime_invoke(gGetHeroByIndex, gActorMgr, params, &e);
+                LOGF(@"[tick %d] GetHeroActorByIndex(%d) -> %p exc=%p", tick, i, actor, e);
+                if (actor && !e) LogActor(gCtx, actor, i);
+            }
+        }
+    } @catch (NSException *e) {
+        LOGF(@"ProbeTick exception %@ %@", e.name, e.reason);
+    }
+    if (gTick < 180) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ProbeTick(); });
+    } else {
+        LOGF(@"=== probe polling finished (180 ticks / ~15 min) ===");
+    }
 }
 
 static void RunProbe() {
@@ -213,7 +271,8 @@ static void RunProbe() {
     void *battle = p_class_from_name(base, "", "BattleSysMgr");
     void *amClass = p_class_from_name(core, "Assets.Scripts.GameLogic", "ActorManager");
     void *linkerClass = p_class_from_name(core, "Assets.Scripts.GameLogic", "ActorLinker");
-    void *metaClass = p_class_from_name(core, "Assets.Scripts.GameLogic.DataCenter", "ActorMeta");
+    // ActorMeta lives in Scripts.Base.dll (type index 36269), not GameCore.
+    void *metaClass = p_class_from_name(base, "Assets.Scripts.GameLogic.DataCenter", "ActorMeta");
     LOGF(@"classes BattleSysMgr=%p ActorManager=%p ActorLinker=%p ActorMeta=%p", battle, amClass, linkerClass, metaClass);
 
     DumpFields(battle, "BattleSysMgr");
@@ -253,36 +312,29 @@ static void RunProbe() {
     GF(c.fActorSubType, metaClass, "ActorSubType");
 #undef GF
 
-    // Optional: call the managed getter on the instance to compare with the field.
-    void *getList = p_class_get_method_from_name(amClass, "get_ActorList", 0);
-    LOGF(@"ActorManager.get_ActorList=%p", getList);
-    void *list = nullptr;
-    if (getList) {
-        void *exc = nullptr;
-        list = p_runtime_invoke(getList, actorMgr, nullptr, &exc);
-        LOGF(@"get_ActorList returned=%p exc=%p", list, exc);
-    }
-    if (list) {
-        char cn[128] = {0};
-        bool isList = IsList(list, cn, sizeof(cn));
-        void *items = *reinterpret_cast<void **>(reinterpret_cast<char *>(list) + 16);
-        int32_t size = *reinterpret_cast<int32_t *>(reinterpret_cast<char *>(list) + 24);
-        LOGF(@"actorList class=%s isList=%d items=%p size=%d", cn, isList, items, size);
-        if (isList && items && size > 0 && size < 4096) {
-            void **arr = reinterpret_cast<void **>(reinterpret_cast<char *>(items) + 32);
-            for (int i = 0; i < size && i < 64; i++) LogActor(c, arr[i], i);
-        }
-    }
+    // The first runtime probe showed actorList is a custom DictionaryView<T>,
+    // not List<T>. get_ActorList() returns a value-type view; treating it as a
+    // GC object crashed the process. Use ActorManager's int-indexed getters
+    // through il2cpp_runtime_invoke instead; they return ActorLinker objects.
+    gCtx = c;
+    gActorMgr = actorMgr;
+    gGetHeroCount = p_class_get_method_from_name(amClass, "GetHeroActorCount", 0);
+    gGetHeroByIndex = p_class_get_method_from_name(amClass, "GetHeroActorByIndex", 1);
+    gGetTotalCount = p_class_get_method_from_name(amClass, "GetActorTotalCount", 0);
+    gGetHostRawId = p_class_get_method_from_name(amClass, "GetRawHostPlayerActorId", 0);
+    LOGF(@"getters heroCount=%p heroByIndex=%p totalCount=%p hostRawId=%p",
+         gGetHeroCount, gGetHeroByIndex, gGetTotalCount, gGetHostRawId);
+    if (!gGetHeroCount || !gGetHeroByIndex) { LOGF(@"required getters missing; stopping"); return; }
 
-    // Also dump the first inherited fields of ActorLinker's parents if useful.
+    // Dump ActorLinker's own declared fields once, then start the safe polling loop.
     void *k = linkerClass;
     int depth = 0;
-    while (k && depth < 3) {
+    while (k && depth < 1) {
         LOGF(@"ActorLinker parent[%d] class=%s", depth, p_class_get_name(k));
         DumpFields(k, "ActorLinker.self");
         k = p_class_get_parent(k); depth++;
     }
-    LOGF(@"=== probe done ===");
+    ProbeTick();
 }
 
 __attribute__((constructor))
