@@ -175,11 +175,21 @@ static void LogActor(ProbeContext &c, void *actor, int idx) {
 
 static ProbeContext gCtx;
 static void *gActorMgr;
+static void *gBattleField;
 static void *gGetHeroCount;
 static void *gGetHeroByIndex;
 static void *gGetTotalCount;
 static void *gGetHostRawId;
+static bool gGettersReady = false;
 static int gTick = 0;
+
+static const char *ObjClassName(void *obj) {
+    if (!obj) return "(null)";
+    void *k = p_object_get_class(obj);
+    if (!k) return "(no class)";
+    const char *n = p_class_get_name(k);
+    return n ? n : "(no name)";
+}
 
 static bool InvokeInt(void *method, void *instance, void **params, int32_t *out, void **excOut) {
     void *exc = nullptr;
@@ -192,41 +202,93 @@ static bool InvokeInt(void *method, void *instance, void **params, int32_t *out,
     return true;
 }
 
+// BattleSysMgr's static fields are zero-argument Func<T> delegates (type name
+// printed as Func`1). Reading the static field yields the delegate object, not
+// the service. Invoking System.Func<T>.Invoke on that delegate runs the game's
+// own getter and returns the real manager object.
+static void *InvokeZeroArgDelegate(void *del, const char *label) {
+    if (!del) { LOGF(@"%s delegate is null", label); return nullptr; }
+    void *dcls = p_object_get_class(del);
+    const char *dn = p_class_get_name(dcls);
+    LOGF(@"%s delegate=%p class=%s", label, del, dn ? dn : "(null)");
+    void *inv = p_class_get_method_from_name(dcls, "Invoke", 0);
+    if (!inv) {
+        void *k = dcls;
+        for (int depth = 0; k && depth < 4 && !inv; depth++) {
+            inv = p_class_get_method_from_name(k, "Invoke", 0);
+            LOGF(@"  lookup Invoke(%s) depth=%d -> %p", p_class_get_name(k), depth, inv);
+            k = p_class_get_parent(k);
+        }
+    }
+    if (!inv) { LOGF(@"%s: Invoke method not found", label); return nullptr; }
+    void *exc = nullptr;
+    void *ret = p_runtime_invoke(inv, del, nullptr, &exc);
+    LOGF(@"%s Invoke -> %p exc=%p excClass=%s resultClass=%s", label, ret, exc,
+         exc ? ObjClassName(exc) : "nil", ret ? ObjClassName(ret) : "nil");
+    if (exc) return nullptr;
+    return ret;
+}
+
+static void ProbeTick();
+
+static void ScheduleNextTick() {
+    if (gTick < 180) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ProbeTick(); });
+    } else {
+        LOGF(@"=== probe polling finished (180 ticks / ~15 min) ===");
+    }
+}
+
 static void ProbeTick() {
+    int tick = gTick++;
     @try {
-        int tick = gTick++;
+        if (!gGettersReady) { LOGF(@"[tick %d] getters not ready", tick); ScheduleNextTick(); return; }
+        if (!gActorMgr) {
+            void *del = nullptr;
+            p_field_static_get_value(gBattleField, &del);
+            void *m = InvokeZeroArgDelegate(del, "BattleSysMgr.ActorManager");
+            if (m) {
+                const char *cn = ObjClassName(m);
+                LOGF(@"[tick %d] ActorManager candidate=%p class=%s", tick, m, cn);
+                if (std::strcmp(cn, "ActorManager") == 0) gActorMgr = m;
+            }
+            if (!gActorMgr) { LOGF(@"[tick %d] ActorManager not available yet", tick); ScheduleNextTick(); return; }
+            gCtx.actorMgr = gActorMgr;
+            LOGF(@"[tick %d] using ActorManager=%p", tick, gActorMgr);
+        }
         void *exc = nullptr;
         int32_t heroCount = -1;
         bool ok = InvokeInt(gGetHeroCount, gActorMgr, nullptr, &heroCount, &exc);
-        LOGF(@"[tick %d] GetHeroActorCount ok=%d count=%d exc=%p", tick, ok, heroCount, exc);
+        LOGF(@"[tick %d] GetHeroActorCount ok=%d count=%d exc=%p excClass=%s", tick, ok, heroCount, exc,
+             exc ? ObjClassName(exc) : "nil");
+        if (!ok) { ScheduleNextTick(); return; }
         if (gGetTotalCount) {
             int32_t total = -1; void *exc2 = nullptr;
             bool ok2 = InvokeInt(gGetTotalCount, gActorMgr, nullptr, &total, &exc2);
-            LOGF(@"[tick %d] GetActorTotalCount ok=%d count=%d exc=%p", tick, ok2, total, exc2);
+            LOGF(@"[tick %d] GetActorTotalCount ok=%d count=%d exc=%p excClass=%s", tick, ok2, total, exc2,
+                 exc2 ? ObjClassName(exc2) : "nil");
         }
         if (gGetHostRawId) {
             int32_t hostId = -1; void *exc3 = nullptr;
             bool ok3 = InvokeInt(gGetHostRawId, gActorMgr, nullptr, &hostId, &exc3);
-            LOGF(@"[tick %d] GetRawHostPlayerActorId ok=%d id=%d exc=%p", tick, ok3, hostId, exc3);
+            LOGF(@"[tick %d] GetRawHostPlayerActorId ok=%d id=%d exc=%p excClass=%s", tick, ok3, hostId, exc3,
+                 exc3 ? ObjClassName(exc3) : "nil");
         }
-        if (ok && heroCount > 0) {
+        if (heroCount > 0) {
             for (int i = 0; i < heroCount && i < 64; i++) {
                 int32_t index = i;
                 void *params[1] = { &index };
                 void *e = nullptr;
                 void *actor = p_runtime_invoke(gGetHeroByIndex, gActorMgr, params, &e);
-                LOGF(@"[tick %d] GetHeroActorByIndex(%d) -> %p exc=%p", tick, i, actor, e);
+                LOGF(@"[tick %d] GetHeroActorByIndex(%d) -> %p exc=%p excClass=%s actorClass=%s", tick, i, actor, e,
+                     e ? ObjClassName(e) : "nil", (actor && !e) ? ObjClassName(actor) : "nil");
                 if (actor && !e) LogActor(gCtx, actor, i);
             }
         }
     } @catch (NSException *e) {
         LOGF(@"ProbeTick exception %@ %@", e.name, e.reason);
     }
-    if (gTick < 180) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ ProbeTick(); });
-    } else {
-        LOGF(@"=== probe polling finished (180 ticks / ~15 min) ===");
-    }
+    ScheduleNextTick();
 }
 
 static void RunProbe() {
@@ -280,20 +342,14 @@ static void RunProbe() {
     DumpFields(metaClass, "ActorMeta");
 
     void *fAM = p_class_get_field_from_name(battle, "ActorManager");
-    void *actorMgr = nullptr;
     if (fAM) {
         int flags = p_field_get_flags(fAM);
         size_t off = p_field_get_offset(fAM);
-        LOGF(@"BattleSysMgr.ActorManager flags=0x%x off=0x%zx", flags, off);
-        if (flags & 0x10) {
-            p_field_static_get_value(fAM, &actorMgr);
-        }
+        LOGF(@"BattleSysMgr.ActorManager flags=0x%x off=0x%zx type=%s", flags, off, FieldTypeName(fAM));
     }
-    LOGF(@"ActorManager instance=%p", actorMgr);
-    if (!actorMgr) { LOGF(@"no ActorManager instance; stopping"); return; }
 
     ProbeContext c{};
-    c.actorMgr = actorMgr; c.actorManagerClass = amClass; c.actorLinkerClass = linkerClass; c.actorMetaClass = metaClass;
+    c.actorManagerClass = amClass; c.actorLinkerClass = linkerClass; c.actorMetaClass = metaClass;
 #define GF(v, cls, name) v = p_class_get_field_from_name(cls, name); if (v) LOGF(@"  %s off=0x%zx flags=0x%x type=%s", name, p_field_get_offset(v), p_field_get_flags(v), FieldTypeName(v))
     GF(c.fActorList, amClass, "actorList");
     GF(c.fHeroActors, amClass, "HeroActors");
@@ -312,12 +368,12 @@ static void RunProbe() {
     GF(c.fActorSubType, metaClass, "ActorSubType");
 #undef GF
 
-    // The first runtime probe showed actorList is a custom DictionaryView<T>,
-    // not List<T>. get_ActorList() returns a value-type view; treating it as a
-    // GC object crashed the process. Use ActorManager's int-indexed getters
-    // through il2cpp_runtime_invoke instead; they return ActorLinker objects.
+    // BattleSysMgr.ActorManager is a Func<T> delegate; ProbeTick invokes the
+    // delegate to obtain the real manager. The manager exposes int-indexed
+    // getters that return ActorLinker objects, avoiding custom collection
+    // layouts entirely.
     gCtx = c;
-    gActorMgr = actorMgr;
+    gBattleField = fAM;
     gGetHeroCount = p_class_get_method_from_name(amClass, "GetHeroActorCount", 0);
     gGetHeroByIndex = p_class_get_method_from_name(amClass, "GetHeroActorByIndex", 1);
     gGetTotalCount = p_class_get_method_from_name(amClass, "GetActorTotalCount", 0);
@@ -325,6 +381,7 @@ static void RunProbe() {
     LOGF(@"getters heroCount=%p heroByIndex=%p totalCount=%p hostRawId=%p",
          gGetHeroCount, gGetHeroByIndex, gGetTotalCount, gGetHostRawId);
     if (!gGetHeroCount || !gGetHeroByIndex) { LOGF(@"required getters missing; stopping"); return; }
+    gGettersReady = true;
 
     // Dump ActorLinker's own declared fields once, then start the safe polling loop.
     void *k = linkerClass;
