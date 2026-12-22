@@ -216,9 +216,9 @@ static void RunProbe() {
     void *metaClass = p_class_from_name(core, "Assets.Scripts.GameLogic.DataCenter", "ActorMeta");
     LOGF(@"classes BattleSysMgr=%p ActorManager=%p ActorLinker=%p ActorMeta=%p", battle, amClass, linkerClass, metaClass);
 
-    DumpFields(battle, @"BattleSysMgr");
-    DumpFields(amClass, @"ActorManager");
-    DumpFields(metaClass, @"ActorMeta");
+    DumpFields(battle, "BattleSysMgr");
+    DumpFields(amClass, "ActorManager");
+    DumpFields(metaClass, "ActorMeta");
 
     void *fAM = p_class_get_field_from_name(battle, "ActorManager");
     void *actorMgr = nullptr;
@@ -279,7 +279,7 @@ static void RunProbe() {
     int depth = 0;
     while (k && depth < 3) {
         LOGF(@"ActorLinker parent[%d] class=%s", depth, p_class_get_name(k));
-        DumpFields(k, @"ActorLinker.self");
+        DumpFields(k, "ActorLinker.self");
         k = p_class_get_parent(k); depth++;
     }
     LOGF(@"=== probe done ===");
